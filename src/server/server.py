@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Simple HTTP server to receive and serve stroke data for CYDraw."""
+"""WebSocket server for CYDraw collaborative drawing."""
 
+import asyncio
 import io
 import struct
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from aiohttp import web, WSMsgType
 
 from PIL import Image, ImageDraw
 
@@ -12,12 +12,13 @@ PORT = 8080
 CANVAS_WIDTH = 320
 CANVAS_HEIGHT = 212  # Excludes toolbar
 
-HEADER_FORMAT = "<HBH"
-HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
-VERSION_FORMAT = "<I"
+# Message types
+MSG_STROKE = 0x01
+MSG_CLEAR = 0x02
+MSG_SYNC = 0x03
 
 strokes = []
-current_version = 0
+clients = set()
 
 
 def rgb565_to_rgb888(color):
@@ -33,7 +34,7 @@ def render_canvas():
     img = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), (0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    for _, data in strokes:
+    for data in strokes:
         offset = 0
         color = struct.unpack_from("<H", data, offset)[0]
         offset += 2
@@ -49,7 +50,6 @@ def render_canvas():
             offset += 2
             y = struct.unpack_from("<H", data, offset)[0]
             offset += 2
-            # Draw filled circle
             draw.ellipse(
                 [x - brush_size, y - brush_size, x + brush_size, y + brush_size],
                 fill=rgb
@@ -60,135 +60,175 @@ def render_canvas():
     return buf.getvalue()
 
 
-HTML_PAGE = b"""<!DOCTYPE html>
+HTML_PAGE = """<!DOCTYPE html>
 <html>
 <head>
     <title>CYDraw Canvas</title>
     <style>
         body { background: #222; margin: 20px; font-family: sans-serif; }
         h1 { color: #fff; }
-        img { border: 1px solid #444; }
+        #status { color: #0f0; margin-bottom: 10px; }
+        #status.disconnected { color: #f00; }
+        canvas { border: 1px solid #444; background: #000; }
     </style>
 </head>
 <body>
     <h1>CYDraw Canvas</h1>
-    <img id="canvas" src="/canvas.png" width="640" height="424">
+    <div id="status">Connecting...</div>
+    <canvas id="canvas" width="640" height="424"></canvas>
     <script>
-        setInterval(() => {
-            document.getElementById('canvas').src = '/canvas.png?' + Date.now();
-        }, 2000);
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const status = document.getElementById('status');
+        const scale = 2;
+        let ws;
+
+        function rgb565to888(color) {
+            const r = ((color >> 11) & 0x1F) << 3;
+            const g = ((color >> 5) & 0x3F) << 2;
+            const b = (color & 0x1F) << 3;
+            return `rgb(${r},${g},${b})`;
+        }
+
+        function drawStroke(data, offset) {
+            const view = new DataView(data.buffer, data.byteOffset + offset);
+            const color = view.getUint16(0, true);
+            const brushSize = data[offset + 2];
+            const pointCount = view.getUint16(3, true);
+
+            ctx.fillStyle = rgb565to888(color);
+            let pos = 5;
+            for (let i = 0; i < pointCount; i++) {
+                const x = view.getUint16(pos, true) * scale;
+                const y = view.getUint16(pos + 2, true) * scale;
+                pos += 4;
+                ctx.beginPath();
+                ctx.arc(x, y, brushSize * scale, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            return offset + 5 + pointCount * 4;
+        }
+
+        function connect() {
+            const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${protocol}//${location.host}/ws`);
+            ws.binaryType = 'arraybuffer';
+
+            ws.onopen = () => {
+                status.textContent = 'Connected';
+                status.className = '';
+            };
+
+            ws.onclose = () => {
+                status.textContent = 'Disconnected - reconnecting...';
+                status.className = 'disconnected';
+                setTimeout(connect, 2000);
+            };
+
+            ws.onmessage = (event) => {
+                const data = new Uint8Array(event.data);
+                const msgType = data[0];
+
+                if (msgType === 0x01) {  // Stroke
+                    drawStroke(data, 1);
+                } else if (msgType === 0x02) {  // Clear
+                    ctx.fillStyle = '#000';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                } else if (msgType === 0x03) {  // Full sync
+                    ctx.fillStyle = '#000';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    let offset = 1;
+                    while (offset < data.length) {
+                        offset = drawStroke(data, offset);
+                    }
+                }
+            };
+        }
+
+        connect();
     </script>
 </body>
 </html>
 """
 
 
-class StrokeHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        global current_version
+async def websocket_handler(request):
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
 
-        parsed = urlparse(self.path)
-        path = parsed.path
+    clients.add(ws)
+    print(f"Client connected ({len(clients)} total)")
 
-        if path == "/":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", len(HTML_PAGE))
-            self.end_headers()
-            self.wfile.write(HTML_PAGE)
-            return
+    # Send full sync to new client
+    if strokes:
+        sync_data = bytearray([MSG_SYNC])
+        for stroke in strokes:
+            sync_data.extend(stroke)
+        await ws.send_bytes(bytes(sync_data))
+        print(f"Sent sync: {len(strokes)} strokes")
 
-        if path == "/canvas.png":
-            png_data = render_canvas()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/png")
-            self.send_header("Content-Length", len(png_data))
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.wfile.write(png_data)
-            return
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                data = msg.data
+                msg_type = data[0]
 
-        if path == "/strokes":
-            params = parse_qs(parsed.query)
-            since = int(params.get("since", [0])[0])
+                if msg_type == MSG_STROKE:
+                    stroke_data = data[1:]
+                    strokes.append(bytes(stroke_data))
+                    print(f"Stroke received: {len(stroke_data)} bytes")
 
-            new_data = bytearray()
-            for version, data in strokes:
-                if version > since:
-                    new_data.extend(data)
+                    # Broadcast to all other clients
+                    for client in clients:
+                        if client != ws and not client.closed:
+                            try:
+                                await client.send_bytes(data)
+                            except Exception:
+                                pass
 
-            response = struct.pack(VERSION_FORMAT, current_version) + new_data
+                elif msg_type == MSG_CLEAR:
+                    strokes.clear()
+                    print("Canvas cleared")
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", len(response))
-            self.end_headers()
-            self.wfile.write(response)
+                    # Broadcast clear to all other clients
+                    for client in clients:
+                        if client != ws and not client.closed:
+                            try:
+                                await client.send_bytes(bytes([MSG_CLEAR]))
+                            except Exception:
+                                pass
 
-            if new_data:
-                print(f"Sync: sent {len(new_data)} bytes (since v{since}, now v{current_version})")
-            return
+            elif msg.type == WSMsgType.ERROR:
+                print(f"WebSocket error: {ws.exception()}")
 
-        self.send_error(404)
+    finally:
+        clients.discard(ws)
+        print(f"Client disconnected ({len(clients)} total)")
 
-    def do_POST(self):
-        global current_version
+    return ws
 
-        if self.path != "/strokes":
-            self.send_error(404)
-            return
 
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length < HEADER_SIZE:
-            self.send_error(400, "Payload too small")
-            return
+async def index_handler(request):
+    return web.Response(text=HTML_PAGE, content_type='text/html')
 
-        data = self.rfile.read(content_length)
 
-        color, brush_size, point_count = struct.unpack(HEADER_FORMAT, data[:HEADER_SIZE])
-        expected_size = HEADER_SIZE + (point_count * 4)
-        if len(data) != expected_size:
-            self.send_error(400, f"Expected {expected_size} bytes, got {len(data)}")
-            return
-
-        current_version += 1
-        strokes.append((current_version, bytes(data)))
-
-        print(f"Stroke: color=0x{color:04X}, brush={brush_size}, points={point_count} (v{current_version})")
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"OK")
-
-    def do_DELETE(self):
-        global current_version, strokes
-
-        if self.path != "/strokes":
-            self.send_error(404)
-            return
-
-        strokes.clear()
-        current_version += 1
-        print(f"Canvas cleared (v{current_version})")
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"OK")
-
-    def log_message(self, format, *args):
-        pass
+async def canvas_handler(request):
+    png_data = render_canvas()
+    return web.Response(body=png_data, content_type='image/png',
+                        headers={'Cache-Control': 'no-cache'})
 
 
 def main():
-    server = HTTPServer(("0.0.0.0", PORT), StrokeHandler)
-    print(f"CYDraw server listening on port {PORT}")
+    app = web.Application()
+    app.router.add_get('/', index_handler)
+    app.router.add_get('/ws', websocket_handler)
+    app.router.add_get('/canvas.png', canvas_handler)
+
+    print(f"CYDraw WebSocket server listening on port {PORT}")
     print(f"  View canvas: http://localhost:{PORT}/")
-    print("  GET  /strokes[?since=N] - fetch strokes")
-    print("  POST /strokes - add strokes")
-    print("  DELETE /strokes - clear canvas")
-    server.serve_forever()
+    print(f"  WebSocket:   ws://localhost:{PORT}/ws")
+
+    web.run_app(app, host='0.0.0.0', port=PORT, print=None)
 
 
 if __name__ == "__main__":
