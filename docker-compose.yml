@@ -1,0 +1,8 @@
+services:
+  cydraw:
+    image: julianh2o/cydraw:latest
+    build:
+      context: ./src/server
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
