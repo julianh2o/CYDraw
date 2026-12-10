@@ -5,4 +5,9 @@ services:
       context: ./src/server
     ports:
       - "8080:8080"
+    volumes:
+      - cydraw-data:/data
     restart: unless-stopped
+
+volumes:
+  cydraw-data:

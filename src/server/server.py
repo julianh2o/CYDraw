@@ -2,7 +2,10 @@
 """WebSocket server for CYDraw collaborative drawing."""
 
 import asyncio
+import datetime
 import io
+import os
+import re
 import struct
 from aiohttp import web, WSMsgType
 
@@ -12,13 +15,24 @@ PORT = 8080
 CANVAS_WIDTH = 320
 CANVAS_HEIGHT = 212  # Excludes toolbar
 
+# Snapshot archive
+ARCHIVE_DIR = os.environ.get("ARCHIVE_DIR", "/data/archive")
+SNAPSHOT_INTERVAL_SEC = 60  # only snaps when the canvas actually changed
+
 # Message types
 MSG_STROKE = 0x01
 MSG_CLEAR = 0x02
-MSG_SYNC = 0x03
+MSG_SYNC = 0x03  # legacy bulk sync; server now sends clear + per-stroke
 
 strokes = []
 clients = set()
+
+# Change tracking for the snapshot task
+change_counter = 0
+last_snapshot_counter = -1
+
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.png$")
 
 
 def rgb565_to_rgb888(color):
@@ -60,6 +74,212 @@ def render_canvas():
     return buf.getvalue()
 
 
+def save_snapshot(suffix=""):
+    """Write the current canvas to the archive. Returns rel path or None."""
+    global last_snapshot_counter
+    now = datetime.datetime.now(datetime.timezone.utc)
+    day = now.strftime("%Y-%m-%d")
+    name = f"{now.strftime('%H%M%S')}{suffix}.png"
+    day_dir = os.path.join(ARCHIVE_DIR, day)
+    os.makedirs(day_dir, exist_ok=True)
+    path = os.path.join(day_dir, name)
+    # Avoid clobbering if two snapshots land in the same second
+    n = 1
+    while os.path.exists(path):
+        name = f"{now.strftime('%H%M%S')}-{n}{suffix}.png"
+        path = os.path.join(day_dir, name)
+        n += 1
+    with open(path, "wb") as f:
+        f.write(render_canvas())
+    last_snapshot_counter = change_counter
+    print(f"Snapshot saved: {day}/{name}")
+    return f"{day}/{name}"
+
+
+async def snapshot_task(app):
+    """Periodically archive the canvas when it changed."""
+    while True:
+        await asyncio.sleep(SNAPSHOT_INTERVAL_SEC)
+        try:
+            if change_counter != last_snapshot_counter and strokes:
+                await asyncio.to_thread(save_snapshot)
+        except Exception as e:
+            print(f"Snapshot failed: {e}")
+
+
+async def broadcast(data, sender):
+    """Send to every client except the sender, concurrently.
+
+    A client that blocks or errors gets dropped instead of stalling the sender.
+    """
+    targets = [c for c in clients if c is not sender and not c.closed]
+    if not targets:
+        return
+
+    async def _send(client):
+        try:
+            await asyncio.wait_for(client.send_bytes(data), timeout=5)
+            return True
+        except Exception:
+            return False
+
+    results = await asyncio.gather(*(_send(c) for c in targets))
+    for client, ok in zip(targets, results):
+        if not ok:
+            clients.discard(client)
+            await client.close()
+
+
+def client_kind(request):
+    """Device (ESP32 WebSocketsClient) vs browser, for log readability."""
+    if "arduino" in request.headers.get("Sec-WebSocket-Protocol", "").lower():
+        return "device"
+    return "browser"
+
+
+async def websocket_handler(request):
+    global change_counter
+    ws = web.WebSocketResponse(heartbeat=20)
+    await ws.prepare(request)
+
+    clients.add(ws)
+    peer = request.headers.get("X-Forwarded-For", request.remote)
+    kind = client_kind(request)
+    print(f"Client connected ({kind}, {peer}), {len(clients)} total")
+
+    # Sync: clear + one small message per stroke (keeps every message well
+    # under the ESP32 WebSocketsClient receive limit).
+    stroke_snapshot = list(strokes)
+    try:
+        await ws.send_bytes(bytes([MSG_CLEAR]))
+        for stroke in stroke_snapshot:
+            await ws.send_bytes(bytes([MSG_STROKE]) + stroke)
+        print(f"Sent sync: {len(stroke_snapshot)} strokes ({kind}, {peer})")
+        # Anything appended while we were syncing still has to land.
+        for stroke in strokes[len(stroke_snapshot):]:
+            await ws.send_bytes(bytes([MSG_STROKE]) + stroke)
+    except Exception:
+        pass
+
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                data = msg.data
+                msg_type = data[0]
+
+                if msg_type == MSG_STROKE and len(data) > 1:
+                    stroke_data = bytes(data[1:])
+                    strokes.append(stroke_data)
+                    change_counter += 1
+                    print(f"Stroke received: {len(stroke_data)} bytes")
+                    await broadcast(data, ws)
+
+                elif msg_type == MSG_CLEAR:
+                    if strokes:
+                        # Keep the artwork before it is wiped.
+                        try:
+                            await asyncio.to_thread(save_snapshot, "-clear")
+                        except Exception as e:
+                            print(f"Pre-clear snapshot failed: {e}")
+                    strokes.clear()
+                    change_counter += 1
+                    print("Canvas cleared")
+                    await broadcast(bytes([MSG_CLEAR]), ws)
+
+            elif msg.type == WSMsgType.ERROR:
+                print(f"WebSocket error: {ws.exception()}")
+
+    finally:
+        clients.discard(ws)
+        print(f"Client disconnected ({kind}, {peer}), {len(clients)} total")
+
+    return ws
+
+
+async def index_handler(request):
+    return web.Response(text=HTML_PAGE, content_type='text/html')
+
+
+async def canvas_handler(request):
+    png_data = render_canvas()
+    return web.Response(body=png_data, content_type='image/png',
+                        headers={'Cache-Control': 'no-cache'})
+
+
+def list_archive():
+    """[(day, [name, ...])] newest day and newest file first."""
+    days = []
+    if not os.path.isdir(ARCHIVE_DIR):
+        return days
+    for day in sorted(os.listdir(ARCHIVE_DIR), reverse=True):
+        if not DATE_RE.match(day):
+            continue
+        day_dir = os.path.join(ARCHIVE_DIR, day)
+        if not os.path.isdir(day_dir):
+            continue
+        names = sorted(
+            (n for n in os.listdir(day_dir) if NAME_RE.match(n)),
+            reverse=True,
+        )
+        if names:
+            days.append((day, names))
+    return days
+
+
+ARCHIVE_PAGE = """<!DOCTYPE html>
+<html>
+<head>
+    <title>CYDraw Archive</title>
+    <style>
+        body {{ background: #222; margin: 20px; font-family: sans-serif; color: #fff; }}
+        a.back {{ color: #8cf; }}
+        h2 {{ color: #aaa; font-size: 14px; margin-top: 24px; }}
+        .grid {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+        .grid a img {{ width: 160px; border: 1px solid #444; background: #000; }}
+    </style>
+</head>
+<body>
+    <a class="back" href="/">&larr; Live canvas</a>
+    <h1>CYDraw Archive</h1>
+    {body}
+</body>
+</html>
+"""
+
+
+async def archive_index_handler(request):
+    days = list_archive()
+    if not days:
+        body = "<p>No snapshots yet. Draw something!</p>"
+    else:
+        parts = []
+        for day, names in days:
+            parts.append(f"<h2>{day}</h2><div class='grid'>")
+            for name in names:
+                url = f"/archive/files/{day}/{name}"
+                parts.append(
+                    f"<a href='{url}'><img src='{url}' "
+                    f"loading='lazy' alt='{day} {name}'></a>"
+                )
+            parts.append("</div>")
+        body = "".join(parts)
+    return web.Response(text=ARCHIVE_PAGE.format(body=body),
+                        content_type='text/html')
+
+
+async def archive_file_handler(request):
+    day = request.match_info["day"]
+    name = request.match_info["name"]
+    if not DATE_RE.match(day) or not NAME_RE.match(name):
+        return web.Response(status=404, text="Not found")
+    path = os.path.realpath(os.path.join(ARCHIVE_DIR, day, name))
+    if not path.startswith(os.path.realpath(ARCHIVE_DIR) + os.sep):
+        return web.Response(status=404, text="Not found")
+    if not os.path.isfile(path):
+        return web.Response(status=404, text="Not found")
+    return web.FileResponse(path, headers={'Cache-Control': 'no-cache'})
+
+
 HTML_PAGE = """<!DOCTYPE html>
 <html>
 <head>
@@ -69,19 +289,23 @@ HTML_PAGE = """<!DOCTYPE html>
         h1 { color: #fff; }
         #status { color: #0f0; margin-bottom: 10px; }
         #status.disconnected { color: #f00; }
+        a.archive { color: #8cf; margin-left: 12px; }
         canvas { border: 1px solid #444; background: #000; }
     </style>
 </head>
 <body>
     <h1>CYDraw Canvas</h1>
     <div id="status">Connecting...</div>
-    <canvas id="canvas" width="640" height="424"></canvas>
+    <a class="archive" href="/archive">Archive</a>
+    <p><canvas id="canvas" width="640" height="424"></canvas></p>
     <script>
         const canvas = document.getElementById('canvas');
         const ctx = canvas.getContext('2d');
         const status = document.getElementById('status');
         const scale = 2;
         let ws;
+        let lastMessage = 0;
+        let connected = false;
 
         function rgb565to888(color) {
             const r = ((color >> 11) & 0x1F) << 3;
@@ -115,17 +339,21 @@ HTML_PAGE = """<!DOCTYPE html>
             ws.binaryType = 'arraybuffer';
 
             ws.onopen = () => {
-                status.textContent = 'Connected';
+                connected = true;
+                lastMessage = Date.now();
+                status.textContent = 'Connected - last message 0s ago';
                 status.className = '';
             };
 
             ws.onclose = () => {
+                connected = false;
                 status.textContent = 'Disconnected - reconnecting...';
                 status.className = 'disconnected';
                 setTimeout(connect, 2000);
             };
 
             ws.onmessage = (event) => {
+                lastMessage = Date.now();
                 const data = new Uint8Array(event.data);
                 const msgType = data[0];
 
@@ -134,7 +362,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 } else if (msgType === 0x02) {  // Clear
                     ctx.fillStyle = '#000';
                     ctx.fillRect(0, 0, canvas.width, canvas.height);
-                } else if (msgType === 0x03) {  // Full sync
+                } else if (msgType === 0x03) {  // Full sync (legacy)
                     ctx.fillStyle = '#000';
                     ctx.fillRect(0, 0, canvas.width, canvas.height);
                     let offset = 1;
@@ -145,6 +373,19 @@ HTML_PAGE = """<!DOCTYPE html>
             };
         }
 
+        // Watchdog: show message age, force a reconnect if the socket goes
+        // silent for a minute (half-open sockets through a proxy can hang).
+        setInterval(() => {
+            if (!connected) return;
+            const age = Math.round((Date.now() - lastMessage) / 1000);
+            if (age > 60) {
+                status.textContent = 'Silent for 60s - reconnecting...';
+                ws.close();
+                return;
+            }
+            status.textContent = `Connected - last message ${age}s ago`;
+        }, 1000);
+
         connect();
     </script>
 </body>
@@ -152,81 +393,33 @@ HTML_PAGE = """<!DOCTYPE html>
 """
 
 
-async def websocket_handler(request):
-    ws = web.WebSocketResponse()
-    await ws.prepare(request)
-
-    clients.add(ws)
-    print(f"Client connected ({len(clients)} total)")
-
-    # Send full sync to new client
-    if strokes:
-        sync_data = bytearray([MSG_SYNC])
-        for stroke in strokes:
-            sync_data.extend(stroke)
-        await ws.send_bytes(bytes(sync_data))
-        print(f"Sent sync: {len(strokes)} strokes")
-
-    try:
-        async for msg in ws:
-            if msg.type == WSMsgType.BINARY:
-                data = msg.data
-                msg_type = data[0]
-
-                if msg_type == MSG_STROKE:
-                    stroke_data = data[1:]
-                    strokes.append(bytes(stroke_data))
-                    print(f"Stroke received: {len(stroke_data)} bytes")
-
-                    # Broadcast to all other clients
-                    for client in clients:
-                        if client != ws and not client.closed:
-                            try:
-                                await client.send_bytes(data)
-                            except Exception:
-                                pass
-
-                elif msg_type == MSG_CLEAR:
-                    strokes.clear()
-                    print("Canvas cleared")
-
-                    # Broadcast clear to all other clients
-                    for client in clients:
-                        if client != ws and not client.closed:
-                            try:
-                                await client.send_bytes(bytes([MSG_CLEAR]))
-                            except Exception:
-                                pass
-
-            elif msg.type == WSMsgType.ERROR:
-                print(f"WebSocket error: {ws.exception()}")
-
-    finally:
-        clients.discard(ws)
-        print(f"Client disconnected ({len(clients)} total)")
-
-    return ws
+async def on_startup(app):
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    task = asyncio.create_task(snapshot_task(app))
+    app["snapshot_task"] = task
 
 
-async def index_handler(request):
-    return web.Response(text=HTML_PAGE, content_type='text/html')
-
-
-async def canvas_handler(request):
-    png_data = render_canvas()
-    return web.Response(body=png_data, content_type='image/png',
-                        headers={'Cache-Control': 'no-cache'})
+async def on_shutdown(app):
+    task = app.get("snapshot_task")
+    if task:
+        task.cancel()
 
 
 def main():
     app = web.Application()
+    app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
     app.router.add_get('/', index_handler)
     app.router.add_get('/ws', websocket_handler)
     app.router.add_get('/canvas.png', canvas_handler)
+    app.router.add_get('/archive', archive_index_handler)
+    app.router.add_get('/archive/files/{day}/{name}', archive_file_handler)
 
     print(f"CYDraw WebSocket server listening on port {PORT}")
     print(f"  View canvas: http://localhost:{PORT}/")
+    print(f"  Archive:     http://localhost:{PORT}/archive")
     print(f"  WebSocket:   ws://localhost:{PORT}/ws")
+    print(f"  Snapshots:   {ARCHIVE_DIR}")
 
     web.run_app(app, host='0.0.0.0', port=PORT, print=None)
 

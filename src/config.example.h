@@ -6,6 +6,6 @@
 #define WIFI_PASS "YOUR_PASSWORD"
 
 // Server configuration
-#define SERVER_HOST "https://cydraw.julianhartline.net"
+#define SERVER_HOST "https://cydraw.bawdyshop.space"
 
 #endif

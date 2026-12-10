@@ -50,9 +50,25 @@ uint16_t strokeColor = TFT_WHITE;
 uint8_t strokeBrushSize = 3;
 bool strokeInProgress = false;
 
+// Outgoing message queue: strokes drawn while disconnected are kept here and
+// flushed on reconnect. Bounded ring; oldest is dropped when full.
+constexpr size_t QUEUE_SLOTS = 16;
+constexpr size_t MAX_MSG_SIZE = 6 + MAX_POINTS * 4;  // header + points
+struct QueuedMessage { uint16_t len; uint8_t data[MAX_MSG_SIZE]; };
+QueuedMessage msgQueue[QUEUE_SLOTS];
+size_t queueHead = 0;
+size_t queueCount = 0;
+
 // WebSocket
 WebSocketsClient webSocket;
 bool wsConnected = false;
+
+// After (re)connect, wait for the server sync before flushing queued strokes
+// so they land on top of the synced canvas.
+bool awaitSync = false;
+unsigned long connectedAt = 0;
+bool gotMessageSinceConnect = false;
+constexpr unsigned long SYNC_WAIT_MS = 3000;
 
 // Server parsing
 String serverHost = "";
@@ -69,6 +85,8 @@ bool hasLastPoint = false;
 // Forward declarations
 void sendStroke();
 void renderStrokes(uint8_t* data, size_t len);
+bool queueMessage(const uint8_t* data, size_t len);
+void flushQueue();
 
 void parseServerHost() {
     String url = SERVER_HOST;
@@ -115,19 +133,60 @@ void endStroke() {
     strokePointCount = 0;
 }
 
-void addPoint(uint16_t x, uint16_t y) {
-    if (!strokeInProgress) return;
-    if (strokePointCount < MAX_POINTS) {
-        strokePoints[strokePointCount++] = {x, y};
+bool queueMessage(const uint8_t* data, size_t len) {
+    if (len == 0 || len > MAX_MSG_SIZE) return false;
+    if (queueCount == QUEUE_SLOTS) {
+        Serial.println("Send queue full: dropping oldest message");
+        queueHead = (queueHead + 1) % QUEUE_SLOTS;
+        queueCount--;
+    }
+    size_t slot = (queueHead + queueCount) % QUEUE_SLOTS;
+    memcpy(msgQueue[slot].data, data, len);
+    msgQueue[slot].len = len;
+    queueCount++;
+    return true;
+}
+
+void flushQueue() {
+    while (wsConnected && queueCount > 0) {
+        QueuedMessage& m = msgQueue[queueHead];
+        if (!webSocket.sendBIN(m.data, m.len)) break;  // socket full, retry next loop
+        Serial.printf("Sent queued message: %d bytes\n", m.len);
+        queueHead = (queueHead + 1) % QUEUE_SLOTS;
+        queueCount--;
     }
 }
 
-void sendStroke() {
-    if (!wsConnected || strokePointCount == 0) return;
+void addPoint(uint16_t x, uint16_t y) {
+    if (!strokeInProgress) return;
 
-    size_t dataSize = 1 + 5 + (strokePointCount * 4);  // msg_type + header + points
-    uint8_t* buffer = (uint8_t*)malloc(dataSize);
-    if (!buffer) return;
+    // Thin: drop points closer than half a brush width to the last kept one.
+    // The device still draws every point locally; only what we send is thinned.
+    if (strokePointCount > 0) {
+        Point* last = &strokePoints[strokePointCount - 1];
+        int minDist = max(1, (int)strokeBrushSize / 2);
+        int dx = (int)x - (int)last->x;
+        int dy = (int)y - (int)last->y;
+        if (dx * dx + dy * dy < minDist * minDist) return;
+    }
+
+    // Long strokes: when the buffer fills, send it as a chunk and seed the
+    // next chunk with the last point so the chunks join without a gap.
+    if (strokePointCount >= MAX_POINTS) {
+        Point seed = strokePoints[strokePointCount - 1];
+        sendStroke();
+        strokePoints[0] = seed;
+        strokePointCount = 1;
+    }
+
+    strokePoints[strokePointCount++] = {x, y};
+}
+
+void sendStroke() {
+    if (strokePointCount == 0) return;
+
+    uint8_t buffer[MAX_MSG_SIZE];
+    size_t dataSize = 6 + (size_t)strokePointCount * 4;  // msg_type + header + points
 
     buffer[0] = MSG_STROKE;
     buffer[1] = strokeColor & 0xFF;
@@ -144,16 +203,15 @@ void sendStroke() {
         buffer[off++] = (strokePoints[i].y >> 8) & 0xFF;
     }
 
-    webSocket.sendBIN(buffer, dataSize);
-    Serial.printf("Sent stroke: %d points\n", strokePointCount);
-    free(buffer);
+    queueMessage(buffer, dataSize);
+    Serial.printf("Queued stroke: %d points (%d pending)\n", strokePointCount, queueCount);
+    strokePointCount = 0;
 }
 
 void sendClear() {
-    if (!wsConnected) return;
     uint8_t msg = MSG_CLEAR;
-    webSocket.sendBIN(&msg, 1);
-    Serial.println("Sent clear");
+    queueMessage(&msg, 1);
+    Serial.println("Queued clear");
 }
 
 void drawInterpolatedLine(int x0, int y0, int x1, int y1) {
@@ -254,10 +312,15 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
         case WStype_CONNECTED:
             Serial.printf("WebSocket connected to %s\n", (char*)payload);
             wsConnected = true;
+            // Hold queued strokes until the sync has arrived.
+            awaitSync = true;
+            gotMessageSinceConnect = false;
+            connectedAt = millis();
             break;
 
         case WStype_BIN:
             if (length < 1) break;
+            gotMessageSinceConnect = true;
             {
                 uint8_t msgType = payload[0];
                 if (msgType == MSG_STROKE && length > 1) {
@@ -330,12 +393,22 @@ void setup() {
     }
     webSocket.onEvent(webSocketEvent);
     webSocket.setReconnectInterval(3000);
+    webSocket.enableHeartbeat(15000, 3000, 2);
 
     Serial.println("CYDraw ready");
 }
 
 void loop() {
     webSocket.loop();
+
+    // Release the queued-stroke hold once the sync landed (or after a
+    // timeout, e.g. when the server canvas was empty and sent nothing).
+    if (awaitSync && (gotMessageSinceConnect || millis() - connectedAt > SYNC_WAIT_MS)) {
+        awaitSync = false;
+    }
+    if (!awaitSync) {
+        flushQueue();
+    }
 
     if (touch.touched()) {
         TS_Point p = touch.getPoint();
