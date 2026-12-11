@@ -215,11 +215,37 @@ async def index_handler(request):
     return web.Response(text=HTML_PAGE, content_type='text/html')
 
 
+# App icons + PWA manifest, served at the root path from ./static next to this file.
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+ICON_FILES = {
+    "favicon.svg": "image/svg+xml",
+    "favicon.ico": "image/x-icon",
+    "apple-touch-icon.png": "image/png",
+    "icon-192.png": "image/png",
+    "icon-512.png": "image/png",
+    "manifest.webmanifest": "application/manifest+json",
+}
+
+
+def icon_handler(filename, content_type):
+    path = STATIC_DIR / filename
+
+    async def handler(request):
+        return web.FileResponse(path, headers={"Content-Type": content_type})
+
+    return handler
+
+
 INSTALL_PAGE = """<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Install CYDraw</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#352744">
 <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js"></script>
 <h1>Install CYDraw</h1>
 <p>Connect your ESP32 CYD with a USB data cable and open this page over HTTPS in Chrome or Edge.</p>
@@ -313,6 +339,11 @@ ARCHIVE_PAGE = """<!DOCTYPE html>
 <html>
 <head>
     <title>CYDraw Archive</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="icon" href="/favicon.ico" sizes="any">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <meta name="theme-color" content="#352744">
     <style>
         body {{ background: #222; margin: 20px; font-family: sans-serif; color: #fff; }}
         a.back {{ color: #8cf; }}
@@ -367,6 +398,11 @@ HTML_PAGE = """<!DOCTYPE html>
 <html>
 <head>
     <title>CYDraw Canvas</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="icon" href="/favicon.ico" sizes="any">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <meta name="theme-color" content="#352744">
     <style>
         body { background: #222; margin: 20px; font-family: sans-serif; }
         h1 { color: #fff; }
@@ -527,6 +563,8 @@ def create_app():
     app.router.add_get('/canvas.png', canvas_handler)
     app.router.add_get('/archive', archive_index_handler)
     app.router.add_get('/archive/files/{day}/{name}', archive_file_handler)
+    for filename, content_type in ICON_FILES.items():
+        app.router.add_get(f'/{filename}', icon_handler(filename, content_type))
 
     return app
 
