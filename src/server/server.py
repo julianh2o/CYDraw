@@ -4,14 +4,19 @@
 import asyncio
 import datetime
 import io
+import json
 import os
 import re
 import struct
+from pathlib import Path
 from aiohttp import web, WSMsgType
 
 from PIL import Image, ImageDraw
 
 PORT = 8080
+FIRMWARE_DIR = web.AppKey("firmware_dir", Path)
+FIRMWARE_METADATA = web.AppKey("firmware_metadata", dict)
+NO_CACHE = {"Cache-Control": "no-store"}
 CANVAS_WIDTH = 320
 CANVAS_HEIGHT = 212  # Excludes toolbar
 
@@ -26,6 +31,7 @@ MSG_SYNC = 0x03  # legacy bulk sync; server now sends clear + per-stroke
 
 strokes = []
 clients = set()
+devices = {}
 
 # Change tracking for the snapshot task
 change_counter = 0
@@ -127,6 +133,7 @@ async def broadcast(data, sender):
     for client, ok in zip(targets, results):
         if not ok:
             clients.discard(client)
+            devices.pop(client, None)
             await client.close()
 
 
@@ -139,12 +146,17 @@ def client_kind(request):
 
 async def websocket_handler(request):
     global change_counter
-    ws = web.WebSocketResponse(heartbeat=20)
+    ws = web.WebSocketResponse(heartbeat=20, protocols=("arduino",))
     await ws.prepare(request)
 
     clients.add(ws)
     peer = request.headers.get("X-Forwarded-For", request.remote)
     kind = client_kind(request)
+    raw_version = request.query.get("v", "")
+    version = int(raw_version) if re.fullmatch(r"[1-9][0-9]{0,9}", raw_version) else None
+    if version or kind == "device":
+        devices[ws] = version
+        kind = f"device v{version}" if version else "device (version unknown)"
     print(f"Client connected ({kind}, {peer}), {len(clients)} total")
 
     # Sync: clear + one small message per stroke (keeps every message well
@@ -165,6 +177,8 @@ async def websocket_handler(request):
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
                 data = msg.data
+                if not data:
+                    continue
                 msg_type = data[0]
 
                 if msg_type == MSG_STROKE and len(data) > 1:
@@ -191,6 +205,7 @@ async def websocket_handler(request):
 
     finally:
         clients.discard(ws)
+        devices.pop(ws, None)
         print(f"Client disconnected ({kind}, {peer}), {len(clients)} total")
 
     return ws
@@ -198,6 +213,74 @@ async def websocket_handler(request):
 
 async def index_handler(request):
     return web.Response(text=HTML_PAGE, content_type='text/html')
+
+
+INSTALL_PAGE = """<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install CYDraw</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js"></script>
+<h1>Install CYDraw</h1>
+<p>Connect your ESP32 CYD with a USB data cable and open this page over HTTPS in Chrome or Edge.</p>
+<p>Install the firmware, then use the same button to configure WiFi over USB.</p>
+<esp-web-install-button manifest="/install/manifest.json">
+  <span slot="unsupported">Use Chrome or Edge on a computer with Web Serial.</span>
+  <span slot="not-allowed">Open this page over HTTPS.</span>
+</esp-web-install-button>
+<p><a href="/">Back to the canvas</a></p>
+</html>
+"""
+
+
+async def install_handler(request):
+    return web.Response(text=INSTALL_PAGE, content_type="text/html")
+
+
+def firmware_metadata(request):
+    metadata = request.app[FIRMWARE_METADATA]
+    if not metadata:
+        raise web.HTTPServiceUnavailable(text="Firmware has not been built", headers=NO_CACHE)
+    return metadata
+
+
+async def version_handler(request):
+    return web.json_response(firmware_metadata(request), headers=NO_CACHE)
+
+
+async def devices_handler(request):
+    return web.json_response({
+        "devices": [version for ws, version in devices.items() if not ws.closed],
+        "latest": request.app[FIRMWARE_METADATA].get("version"),
+    }, headers=NO_CACHE)
+
+
+async def firmware_handler(request):
+    metadata = firmware_metadata(request)
+    for parameter, field in (("v", "version"), ("md5", "md5"), ("size", "size")):
+        if parameter in request.query and request.query[parameter] != str(metadata[field]):
+            raise web.HTTPConflict(text="Firmware release changed", headers=NO_CACHE)
+    return web.FileResponse(request.app[FIRMWARE_DIR] / "firmware.bin",
+                            headers={**NO_CACHE, "x-MD5": metadata["md5"]})
+
+
+async def factory_handler(request):
+    firmware_metadata(request)
+    return web.FileResponse(request.app[FIRMWARE_DIR] / "firmware-factory.bin", headers=NO_CACHE)
+
+
+async def manifest_handler(request):
+    metadata = firmware_metadata(request)
+    return web.json_response({
+        "name": "CYDraw",
+        "version": str(metadata["version"]),
+        "improv": True,
+        "new_install_prompt_erase": True,
+        "builds": [{
+            "chipFamily": "ESP32",
+            "parts": [{"path": "/install/firmware-factory.bin", "offset": 0}],
+        }],
+    }, headers=NO_CACHE)
 
 
 async def canvas_handler(request):
@@ -289,6 +372,7 @@ HTML_PAGE = """<!DOCTYPE html>
         h1 { color: #fff; }
         #status { color: #0f0; margin-bottom: 10px; }
         #status.disconnected { color: #f00; }
+        #versions { color: #bbb; font-size: 0.9rem; }
         a.archive { color: #8cf; margin-left: 12px; }
         canvas { border: 1px solid #444; background: #000; }
     </style>
@@ -296,7 +380,9 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
     <h1>CYDraw Canvas</h1>
     <div id="status">Connecting...</div>
+    <p id="versions" aria-live="polite"></p>
     <a class="archive" href="/archive">Archive</a>
+    <a class="archive" href="/install">Install</a>
     <p><canvas id="canvas" width="640" height="424"></canvas></p>
     <script>
         const canvas = document.getElementById('canvas');
@@ -386,7 +472,22 @@ HTML_PAGE = """<!DOCTYPE html>
             status.textContent = `Connected - last message ${age}s ago`;
         }, 1000);
 
+        async function refreshVersions() {
+            try {
+                const response = await fetch('/devices');
+                if (!response.ok) return;
+                const {devices, latest} = await response.json();
+                const versions = devices.map(version => version ? `v${version}` : 'unknown');
+                document.getElementById('versions').textContent =
+                    `devices: ${versions.join(', ') || 'none'} · latest: ${latest ? `v${latest}` : 'unavailable'}`;
+            } catch (error) {
+                console.debug('Could not refresh firmware versions', error);
+            }
+        }
+
         connect();
+        refreshVersions();
+        setInterval(refreshVersions, 5000);
     </script>
 </body>
 </html>
@@ -395,6 +496,12 @@ HTML_PAGE = """<!DOCTYPE html>
 
 async def on_startup(app):
     os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    directory = Path(os.environ.get("FIRMWARE_DIR", "/app/firmware"))
+    app[FIRMWARE_DIR] = directory
+    try:
+        app[FIRMWARE_METADATA] = json.loads((directory / "firmware.json").read_text())
+    except FileNotFoundError:
+        app[FIRMWARE_METADATA] = {}
     task = asyncio.create_task(snapshot_task(app))
     app["snapshot_task"] = task
 
@@ -405,23 +512,33 @@ async def on_shutdown(app):
         task.cancel()
 
 
-def main():
+def create_app():
     app = web.Application()
     app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
     app.router.add_get('/', index_handler)
     app.router.add_get('/ws', websocket_handler)
+    app.router.add_get('/version', version_handler)
+    app.router.add_get('/devices', devices_handler)
+    app.router.add_get('/firmware.bin', firmware_handler)
+    app.router.add_get('/install', install_handler)
+    app.router.add_get('/install/manifest.json', manifest_handler)
+    app.router.add_get('/install/firmware-factory.bin', factory_handler)
     app.router.add_get('/canvas.png', canvas_handler)
     app.router.add_get('/archive', archive_index_handler)
     app.router.add_get('/archive/files/{day}/{name}', archive_file_handler)
 
+    return app
+
+
+def main():
     print(f"CYDraw WebSocket server listening on port {PORT}")
     print(f"  View canvas: http://localhost:{PORT}/")
     print(f"  Archive:     http://localhost:{PORT}/archive")
     print(f"  WebSocket:   ws://localhost:{PORT}/ws")
     print(f"  Snapshots:   {ARCHIVE_DIR}")
 
-    web.run_app(app, host='0.0.0.0', port=PORT, print=None)
+    web.run_app(create_app(), host='0.0.0.0', port=PORT, print=None)
 
 
 if __name__ == "__main__":
