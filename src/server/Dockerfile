@@ -20,6 +20,7 @@ COPY src/server/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/server/server.py .
+COPY src/server/static/ ./static/
 COPY --from=firmware /firmware/ /app/firmware/
 
 RUN mkdir -p /data/archive
