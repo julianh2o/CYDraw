@@ -1,11 +1,23 @@
 #include <Arduino.h>
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <WiFiClientSecure.h>
+#include <freertos/queue.h>
 #include <SPI.h>
 #include <TFT_eSPI.h>
 #include <XPT2046_Touchscreen.h>
 #include <WiFi.h>
 #include <WebSocketsClient.h>
 
-#include "config.h"
+#include "provisioning.h"
+
+#ifndef SERVER_URL
+#define SERVER_URL "https://cydraw.bawdyshop.space"
+#endif
+
+String serverUrl = SERVER_URL;
+String installUrl;
 
 // Display
 TFT_eSPI tft = TFT_eSPI();
@@ -89,7 +101,7 @@ bool queueMessage(const uint8_t* data, size_t len);
 void flushQueue();
 
 void parseServerHost() {
-    String url = SERVER_HOST;
+    String url = serverUrl;
     if (url.startsWith("https://")) {
         url = url.substring(8);
         serverPort = 443;
@@ -107,6 +119,7 @@ void parseServerHost() {
         serverHost = url;
         serverPath = "/ws";
     }
+    serverPath += "?v=" + String(FW_VERSION);
     int colonPos = serverHost.indexOf(':');
     if (colonPos > 0) {
         serverPort = serverHost.substring(colonPos + 1).toInt();
@@ -348,22 +361,133 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
     }
 }
 
-void connectWiFi() {
+void drawWiFiStatus(bool setupNeeded) {
+    tft.fillScreen(TFT_BLACK);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
     tft.setCursor(10, 10);
-    tft.print("Connecting to WiFi...");
+    tft.printf("CYDraw v%d\n\n", FW_VERSION);
+    if (setupNeeded) {
+        tft.println("Set up WiFi: plug into USB and open");
+        tft.println(installUrl);
+        tft.println("or use Bluetooth.");
+    } else {
+        tft.println("Connecting to WiFi...");
+    }
+}
 
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+void connectWiFi() {
+    beginProvisioning(installUrl.c_str());
+    bool showSetup = wifiSetupNeeded();
+    drawWiFiStatus(showSetup);
     while (WiFi.status() != WL_CONNECTED) {
-        delay(500);
+        pollProvisioning();
+        if (wifiSetupNeeded() != showSetup) {
+            showSetup = wifiSetupNeeded();
+            drawWiFiStatus(showSetup);
+        }
+        delay(5);
+    }
+    // Finish provisioning and release BLE before opening any TLS sockets.
+    pollProvisioning();
+    tft.fillScreen(TFT_BLACK);
+}
+
+constexpr unsigned long UPDATE_INTERVAL = 60000;
+constexpr unsigned long UPDATE_IDLE = 30000;
+unsigned long lastUpdateCheck;
+unsigned long lastTouch;
+unsigned long updateFailedAt;
+bool updateFailed = false;
+bool checkingVersion = false;
+QueueHandle_t versionResults;
+struct FirmwareRelease {
+    int version;
+    size_t size;
+    char md5[33];
+};
+FirmwareRelease availableRelease{};
+
+FirmwareRelease fetchVersion() {
+    FirmwareRelease release{};
+    HTTPClient http;
+    WiFiClient plain;
+    WiFiClientSecure secure;
+    secure.setInsecure();
+    secure.setHandshakeTimeout(3);
+    http.setConnectTimeout(3000);
+    http.setTimeout(3000);
+    WiFiClient& client = useSSL ? static_cast<WiFiClient&>(secure) : plain;
+    if (http.begin(client, serverUrl + "/version") && http.GET() == HTTP_CODE_OK &&
+        http.getSize() > 0 && http.getSize() <= 256) {
+        JsonDocument metadata;
+        if (!deserializeJson(metadata, http.getString())) {
+            int version = metadata["version"] | 0;
+            size_t size = metadata["size"] | 0u;
+            const char* md5 = metadata["md5"] | "";
+            if (version > FW_VERSION && size > 0 && strlen(md5) == 32 &&
+                strspn(md5, "0123456789abcdef") == 32) {
+                release.version = version;
+                release.size = size;
+                memcpy(release.md5, md5, sizeof(release.md5));
+            }
+        }
+    }
+    http.end();
+    return release;
+}
+
+void versionTask(void*) {
+    FirmwareRelease release = fetchVersion();
+    xQueueSend(versionResults, &release, 0);
+    vTaskDelete(nullptr);
+}
+
+void checkForUpdate() {
+    if (checkingVersion && xQueueReceive(versionResults, &availableRelease, 0) == pdTRUE) {
+        checkingVersion = false;
+    }
+    if (WiFi.status() != WL_CONNECTED) return;
+
+    unsigned long now = millis();
+    if (!checkingVersion && now - lastUpdateCheck >= UPDATE_INTERVAL && versionResults) {
+        lastUpdateCheck = now;
+        checkingVersion = xTaskCreate(versionTask, "firmware-version", 8192,
+                                      nullptr, 1, nullptr) == pdPASS;
     }
 
+    if (checkingVersion || !availableRelease.version || strokeInProgress ||
+        now - lastTouch < UPDATE_IDLE || awaitSync) return;
+    flushQueue();
+    if (queueCount) return;
+
+    webSocket.disconnect();
+    String url = serverUrl + "/firmware.bin?v=" + String(availableRelease.version) +
+                 "&md5=" + availableRelease.md5 + "&size=" + String(availableRelease.size);
     tft.fillScreen(TFT_BLACK);
     tft.setCursor(10, 10);
-    tft.print("IP: ");
-    tft.print(WiFi.localIP());
-    delay(1000);
+    tft.printf("Updating to v%d", availableRelease.version);
+    tft.drawRect(10, 35, 300, 16, TFT_WHITE);
+    Serial.printf("OTA v%d, free heap: %u\n", availableRelease.version, ESP.getFreeHeap());
+    httpUpdate.onProgress([](int done, int total) {
+        if (total > 0) tft.fillRect(11, 36, int(298LL * done / total), 14, TFT_GREEN);
+    });
+
+    WiFiClient plain;
+    WiFiClientSecure secure;
+    secure.setInsecure();
+    WiFiClient& client = useSSL ? static_cast<WiFiClient&>(secure) : plain;
+    if (httpUpdate.update(client, url) == HTTP_UPDATE_OK) ESP.restart();
+
+    String error = httpUpdate.getLastErrorString();
+    Serial.printf("OTA failed: %.70s\n", error.c_str());
     tft.fillScreen(TFT_BLACK);
+    tft.setCursor(10, 10);
+    tft.println("Update failed");
+    tft.println(error);
+    updateFailedAt = millis();
+    updateFailed = true;
+    availableRelease = {};
+    lastUpdateCheck = updateFailedAt;
 }
 
 void setup() {
@@ -381,6 +505,8 @@ void setup() {
     touch.begin(touchSPI);
     touch.setRotation(1);
 
+    while (serverUrl.endsWith("/")) serverUrl.remove(serverUrl.length() - 1);
+    installUrl = serverUrl + "/install";
     connectWiFi();
     parseServerHost();
     drawToolbar();
@@ -395,11 +521,25 @@ void setup() {
     webSocket.setReconnectInterval(3000);
     webSocket.enableHeartbeat(15000, 3000, 2);
 
-    Serial.println("CYDraw ready");
+    lastUpdateCheck = millis() - (UPDATE_INTERVAL - 10000);
+    lastTouch = millis();
+    versionResults = xQueueCreate(1, sizeof(FirmwareRelease));
+    Serial.printf("CYDraw ready, v%d\n", FW_VERSION);
 }
 
 void loop() {
-    webSocket.loop();
+    pollProvisioning();
+    if (updateFailed) {
+        if (millis() - updateFailedAt < 2000) {
+            delay(5);
+            return;
+        }
+        updateFailed = false;
+        tft.fillScreen(TFT_BLACK);
+        drawToolbar();
+    }
+    if (WiFi.status() == WL_CONNECTED) webSocket.loop();
+    else if (wsConnected) webSocket.disconnect();
 
     // Release the queued-stroke hold once the sync landed (or after a
     // timeout, e.g. when the server canvas was empty and sent nothing).
@@ -411,6 +551,7 @@ void loop() {
     }
 
     if (touch.touched()) {
+        lastTouch = millis();
         TS_Point p = touch.getPoint();
         int x = constrain(mapTouchX(p.x), 0, SCREEN_WIDTH - 1);
         int y = constrain(mapTouchY(p.y), 0, SCREEN_HEIGHT - 1);
@@ -437,5 +578,6 @@ void loop() {
         }
     }
 
+    checkForUpdate();
     delay(5);
 }

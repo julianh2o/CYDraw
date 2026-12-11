@@ -2,7 +2,8 @@ services:
   cydraw:
     image: julianh2o/cydraw:latest
     build:
-      context: ./src/server
+      context: .
+      dockerfile: src/server/Dockerfile
     ports:
       - "8080:8080"
     volumes:

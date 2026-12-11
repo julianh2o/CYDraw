@@ -1,0 +1,5 @@
+.git
+.pio
+.vscode
+src/config.h
+**/__pycache__

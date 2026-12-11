@@ -1,6 +1,3 @@
-# Config with secrets
-src/config.h
-
 # PlatformIO
 .pio/
 .vscode/
