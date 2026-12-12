@@ -4,7 +4,8 @@ A collaborative drawing app for the ESP32 Cheap Yellow Display (CYD). Multiple d
 
 ## Features
 
-- Touch drawing with interpolated strokes, multiple brush sizes and colors
+- Touch drawing with interpolated strokes, multiple brush sizes and colors (black works as an eraser on the black canvas)
+- Undo and redo buttons. By default each device undoes only its own strokes and clears, and its history survives reconnects (the device sends its MAC as `id`). A long stroke undoes as one piece. Set `UNDO_SCOPE=shared` on the server for one history across all devices
 - Real-time sync between multiple CYD devices
 - Web viewer at `http://<server>:8080/`
 - Clear canvas syncs across all devices
@@ -43,6 +44,14 @@ docker compose up -d
 ```
 
 The `/data` volume stores the snapshot archive (`/data/archive/YYYY-MM-DD/HHMMSS.png`, UTC). The canvas itself stays in memory only: a snapshot is written once a minute when something changed, and one right before every clear. Browse them at `http://<server>:8080/archive`.
+
+### Tests
+
+```bash
+cd src/server
+pip install -r requirements.txt pytest
+pytest -q
+```
 
 ### Python (alternative)
 
