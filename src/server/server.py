@@ -33,9 +33,10 @@ MSG_UNDO = 0x04
 MSG_REDO = 0x05
 MSG_STROKE_CONT = 0x06  # later chunk of a long stroke; re-sent to clients as MSG_STROKE
 
+# "shared": one history for the whole canvas; undo takes back the latest
+# stroke or clear, whoever made it.
 # "device": undo only takes back the pressing device's own strokes and clears.
-# "shared": one history for the whole canvas, whoever drew it.
-UNDO_SCOPE = os.environ.get("UNDO_SCOPE", "device")
+UNDO_SCOPE = os.environ.get("UNDO_SCOPE", "shared")
 HISTORY_LIMIT = 50  # undo steps kept per history
 
 

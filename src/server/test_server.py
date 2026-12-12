@@ -45,6 +45,16 @@ def fresh_state(monkeypatch):
     yield
 
 
+def test_default_scope_is_shared():
+    import importlib
+    env = os.environ.pop("UNDO_SCOPE", None)
+    try:
+        assert importlib.reload(server).UNDO_SCOPE == "shared"
+    finally:
+        if env is not None:
+            os.environ["UNDO_SCOPE"] = env
+
+
 def test_undo_redo_own_strokes():
     server.add_stroke(A, S1)
     server.add_stroke(A, S2)

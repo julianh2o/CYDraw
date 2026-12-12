@@ -5,7 +5,7 @@ A collaborative drawing app for the ESP32 Cheap Yellow Display (CYD). Multiple d
 ## Features
 
 - Touch drawing with interpolated strokes, multiple brush sizes and colors (black works as an eraser on the black canvas)
-- Undo and redo buttons. By default each device undoes only its own strokes and clears, and its history survives reconnects (the device sends its MAC as `id`). A long stroke undoes as one piece. Set `UNDO_SCOPE=shared` on the server for one history across all devices
+- Undo and redo buttons. By default the canvas has one shared history: undo takes back the latest stroke or clear, whoever made it. A long stroke undoes as one piece. Set `UNDO_SCOPE=device` on the server so each device undoes only its own strokes and clears (the device sends its MAC as `id`, so its history survives reconnects)
 - Real-time sync between multiple CYD devices
 - Web viewer at `http://<server>:8080/`
 - Clear canvas syncs across all devices
