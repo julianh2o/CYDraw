@@ -1,3 +1,7 @@
 # PlatformIO
 .pio/
 .vscode/
+
+# Python
+__pycache__/
+.pytest_cache/

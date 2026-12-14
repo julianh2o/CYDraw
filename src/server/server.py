@@ -8,6 +8,7 @@ import json
 import os
 import re
 import struct
+from dataclasses import dataclass
 from pathlib import Path
 from aiohttp import web, WSMsgType
 
@@ -28,10 +29,33 @@ SNAPSHOT_INTERVAL_SEC = 60  # only snaps when the canvas actually changed
 MSG_STROKE = 0x01
 MSG_CLEAR = 0x02
 MSG_SYNC = 0x03  # legacy bulk sync; server now sends clear + per-stroke
+MSG_UNDO = 0x04
+MSG_REDO = 0x05
+MSG_STROKE_CONT = 0x06  # later chunk of a long stroke; re-sent to clients as MSG_STROKE
 
-strokes = []
+# "shared": one history for the whole canvas; undo takes back the latest
+# stroke or clear, whoever made it.
+# "device": undo only takes back the pressing device's own strokes and clears.
+UNDO_SCOPE = os.environ.get("UNDO_SCOPE", "shared")
+HISTORY_LIMIT = 50  # undo steps kept per history
+
+
+@dataclass(eq=False)
+class Stroke:
+    data: bytes   # color(2) size(1) count(2) points, as sent by the device
+    author: str
+    gesture: int  # finger-down to finger-up; chunks of one stroke share it
+
+
+strokes: list[Stroke] = []
 clients = set()
 devices = {}
+
+# Undo/redo. Actions are ["draw", gesture, removed_strokes] or
+# ["clear", cleared_strokes]; keyed by history_key().
+history = {}
+current_gesture = {}  # author -> gesture of their latest stroke
+next_gesture = 0
 
 # Change tracking for the snapshot task
 change_counter = 0
@@ -49,12 +73,83 @@ def rgb565_to_rgb888(color):
     return (r, g, b)
 
 
+def history_key(author):
+    return "shared" if UNDO_SCOPE == "shared" else author
+
+
+def _history(author):
+    return history.setdefault(history_key(author), {"undo": [], "redo": []})
+
+
+def _push_undo(h, action, new_work=True):
+    h["undo"].append(action)
+    del h["undo"][:-HISTORY_LIMIT]
+    if new_work:
+        h["redo"].clear()
+
+
+def add_stroke(author, data, continues=False):
+    """Store a stroke. Continuation chunks join the author's current gesture."""
+    global next_gesture
+    if not continues or author not in current_gesture:
+        next_gesture += 1
+        current_gesture[author] = next_gesture
+        _push_undo(_history(author), ["draw", next_gesture, None])
+    strokes.append(Stroke(data, author, current_gesture[author]))
+
+
+def clear_strokes(author):
+    cleared = list(strokes)
+    strokes.clear()
+    if cleared:
+        _push_undo(_history(author), ["clear", cleared])
+    return cleared
+
+
+def undo(author):
+    """Take back the author's latest action. Returns True if the canvas changed."""
+    h = _history(author)
+    while h["undo"]:
+        action = h["undo"].pop()
+        if action[0] == "draw":
+            gesture = action[1]
+            removed = [s for s in strokes if s.gesture == gesture]
+            if not removed:
+                continue  # already wiped by a clear; try the step before it
+            strokes[:] = [s for s in strokes if s.gesture != gesture]
+            h["redo"].append(["draw", gesture, removed])
+        else:
+            cleared = action[1]
+            # Restore under anything drawn since the clear.
+            strokes[:0] = cleared
+            h["redo"].append(["clear", cleared])
+        return True
+    return False
+
+
+def redo(author):
+    """Re-apply the author's last undone action. Returns True if the canvas changed."""
+    h = _history(author)
+    if not h["redo"]:
+        return False
+    action = h["redo"].pop()
+    if action[0] == "draw":
+        strokes.extend(action[2])
+        _push_undo(h, ["draw", action[1], None], new_work=False)
+    else:
+        cleared = {id(s) for s in action[1]}
+        strokes[:] = [s for s in strokes if id(s) not in cleared]
+        _push_undo(h, ["clear", action[1]], new_work=False)
+    return True
+
+
 def render_canvas():
     """Render all strokes to a PNG image."""
     img = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), (0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    for data in strokes:
+    for stroke in strokes:
+        data = stroke.data
         offset = 0
         color = struct.unpack_from("<H", data, offset)[0]
         offset += 2
@@ -137,6 +232,38 @@ async def broadcast(data, sender):
             await client.close()
 
 
+async def send_canvas(ws):
+    """Clear + one small message per stroke (keeps every message well under
+    the ESP32 WebSocketsClient receive limit)."""
+    snapshot = list(strokes)
+    await ws.send_bytes(bytes([MSG_CLEAR]))
+    for stroke in snapshot:
+        await ws.send_bytes(bytes([MSG_STROKE]) + stroke.data)
+    return len(snapshot)
+
+
+async def resync_all():
+    """Redraw every screen from the server canvas (after undo/redo)."""
+    targets = [c for c in clients if not c.closed]
+
+    async def _send(client):
+        try:
+            await asyncio.wait_for(send_canvas(client), timeout=10)
+            return True
+        except Exception:
+            return False
+
+    results = await asyncio.gather(*(_send(c) for c in targets))
+    for client, ok in zip(targets, results):
+        if not ok:
+            clients.discard(client)
+            devices.pop(client, None)
+            await client.close()
+
+
+DEVICE_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
 def client_kind(request):
     """Device (ESP32 WebSocketsClient) vs browser, for log readability."""
     if "arduino" in request.headers.get("Sec-WebSocket-Protocol", "").lower():
@@ -157,19 +284,18 @@ async def websocket_handler(request):
     if version or kind == "device":
         devices[ws] = version
         kind = f"device v{version}" if version else "device (version unknown)"
-    print(f"Client connected ({kind}, {peer}), {len(clients)} total")
+    raw_id = request.query.get("id", "").lower()
+    # Devices send their MAC so undo history survives reconnects; older
+    # firmware without one gets a per-connection history.
+    author = f"dev-{raw_id}" if DEVICE_ID_RE.match(raw_id) else f"conn-{id(ws):x}"
+    print(f"Client connected ({kind}, {peer}, {author}), {len(clients)} total")
 
-    # Sync: clear + one small message per stroke (keeps every message well
-    # under the ESP32 WebSocketsClient receive limit).
-    stroke_snapshot = list(strokes)
     try:
-        await ws.send_bytes(bytes([MSG_CLEAR]))
-        for stroke in stroke_snapshot:
-            await ws.send_bytes(bytes([MSG_STROKE]) + stroke)
-        print(f"Sent sync: {len(stroke_snapshot)} strokes ({kind}, {peer})")
+        sent = await send_canvas(ws)
+        print(f"Sent sync: {sent} strokes ({kind}, {peer})")
         # Anything appended while we were syncing still has to land.
-        for stroke in strokes[len(stroke_snapshot):]:
-            await ws.send_bytes(bytes([MSG_STROKE]) + stroke)
+        for stroke in strokes[sent:]:
+            await ws.send_bytes(bytes([MSG_STROKE]) + stroke.data)
     except Exception:
         pass
 
@@ -181,12 +307,13 @@ async def websocket_handler(request):
                     continue
                 msg_type = data[0]
 
-                if msg_type == MSG_STROKE and len(data) > 1:
+                if msg_type in (MSG_STROKE, MSG_STROKE_CONT) and len(data) > 1:
                     stroke_data = bytes(data[1:])
-                    strokes.append(stroke_data)
+                    add_stroke(author, stroke_data, continues=msg_type == MSG_STROKE_CONT)
                     change_counter += 1
                     print(f"Stroke received: {len(stroke_data)} bytes")
-                    await broadcast(data, ws)
+                    # Older clients only know MSG_STROKE.
+                    await broadcast(bytes([MSG_STROKE]) + stroke_data, ws)
 
                 elif msg_type == MSG_CLEAR:
                     if strokes:
@@ -195,10 +322,18 @@ async def websocket_handler(request):
                             await asyncio.to_thread(save_snapshot, "-clear")
                         except Exception as e:
                             print(f"Pre-clear snapshot failed: {e}")
-                    strokes.clear()
+                    clear_strokes(author)
                     change_counter += 1
                     print("Canvas cleared")
                     await broadcast(bytes([MSG_CLEAR]), ws)
+
+                elif msg_type in (MSG_UNDO, MSG_REDO):
+                    name = "Undo" if msg_type == MSG_UNDO else "Redo"
+                    changed = undo(author) if msg_type == MSG_UNDO else redo(author)
+                    print(f"{name} from {author}: {'applied' if changed else 'nothing to do'}")
+                    if changed:
+                        change_counter += 1
+                        await resync_all()
 
             elif msg.type == WSMsgType.ERROR:
                 print(f"WebSocket error: {ws.exception()}")

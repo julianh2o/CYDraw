@@ -11,6 +11,7 @@
 #include <WebSocketsClient.h>
 
 #include "provisioning.h"
+#include "toolbar.h"
 
 #ifndef SERVER_URL
 #define SERVER_URL "https://cydraw.bawdyshop.space"
@@ -29,21 +30,9 @@ SPIClass touchSPI(VSPI);
 XPT2046_Touchscreen touch(TOUCH_CS, TOUCH_IRQ);
 
 // Screen dimensions
-constexpr int SCREEN_WIDTH = 320;
-constexpr int SCREEN_HEIGHT = 240;
-constexpr int TOOLBAR_HEIGHT = 28;
-constexpr int CANVAS_HEIGHT = SCREEN_HEIGHT - TOOLBAR_HEIGHT;
-constexpr int BUTTON_COUNT = 12;
-constexpr int BUTTON_WIDTH = SCREEN_WIDTH / BUTTON_COUNT;
-
-// Brush sizes and colors
-constexpr uint8_t BRUSH_SIZES[] = {1, 3, 8};
-constexpr int BRUSH_SIZE_COUNT = 3;
-constexpr uint16_t COLORS[] = {
-    TFT_WHITE, TFT_RED, TFT_ORANGE, TFT_YELLOW,
-    TFT_GREEN, TFT_CYAN, TFT_BLUE, TFT_MAGENTA
-};
-constexpr int COLOR_COUNT = 8;
+constexpr int SCREEN_WIDTH = toolbar::SCREEN_WIDTH;
+constexpr int SCREEN_HEIGHT = toolbar::SCREEN_HEIGHT;
+constexpr int CANVAS_HEIGHT = toolbar::TOP;
 
 uint8_t brushSize = 3;
 uint16_t brushColor = TFT_WHITE;
@@ -52,6 +41,9 @@ uint16_t brushColor = TFT_WHITE;
 constexpr uint8_t MSG_STROKE = 0x01;
 constexpr uint8_t MSG_CLEAR = 0x02;
 constexpr uint8_t MSG_SYNC = 0x03;
+constexpr uint8_t MSG_UNDO = 0x04;
+constexpr uint8_t MSG_REDO = 0x05;
+constexpr uint8_t MSG_STROKE_CONT = 0x06;  // later chunk of the same finger stroke
 
 // Stroke buffer
 constexpr size_t MAX_POINTS = 300;
@@ -61,6 +53,7 @@ uint16_t strokePointCount = 0;
 uint16_t strokeColor = TFT_WHITE;
 uint8_t strokeBrushSize = 3;
 bool strokeInProgress = false;
+bool strokeContinues = false;  // next chunk belongs to an already-sent stroke
 
 // Outgoing message queue: strokes drawn while disconnected are kept here and
 // flushed on reconnect. Bounded ring; oldest is dropped when full.
@@ -119,7 +112,12 @@ void parseServerHost() {
         serverHost = url;
         serverPath = "/ws";
     }
-    serverPath += "?v=" + String(FW_VERSION);
+    // Stable per-device id so the server keeps each device's undo history
+    // across reconnects.
+    String mac = WiFi.macAddress();
+    mac.replace(":", "");
+    mac.toLowerCase();
+    serverPath += "?v=" + String(FW_VERSION) + "&id=" + mac;
     int colonPos = serverHost.indexOf(':');
     if (colonPos > 0) {
         serverPort = serverHost.substring(colonPos + 1).toInt();
@@ -136,6 +134,7 @@ void beginStroke() {
     strokeColor = brushColor;
     strokeBrushSize = brushSize;
     strokePointCount = 0;
+    strokeContinues = false;
 }
 
 void endStroke() {
@@ -188,6 +187,7 @@ void addPoint(uint16_t x, uint16_t y) {
     if (strokePointCount >= MAX_POINTS) {
         Point seed = strokePoints[strokePointCount - 1];
         sendStroke();
+        strokeContinues = true;
         strokePoints[0] = seed;
         strokePointCount = 1;
     }
@@ -201,7 +201,7 @@ void sendStroke() {
     uint8_t buffer[MAX_MSG_SIZE];
     size_t dataSize = 6 + (size_t)strokePointCount * 4;  // msg_type + header + points
 
-    buffer[0] = MSG_STROKE;
+    buffer[0] = strokeContinues ? MSG_STROKE_CONT : MSG_STROKE;
     buffer[1] = strokeColor & 0xFF;
     buffer[2] = (strokeColor >> 8) & 0xFF;
     buffer[3] = strokeBrushSize;
@@ -227,6 +227,12 @@ void sendClear() {
     Serial.println("Queued clear");
 }
 
+// Undo/redo are applied by the server, which then resyncs every screen.
+void sendHistory(uint8_t msg) {
+    queueMessage(&msg, 1);
+    Serial.println(msg == MSG_UNDO ? "Queued undo" : "Queued redo");
+}
+
 void drawInterpolatedLine(int x0, int y0, int x1, int y1) {
     int dx = abs(x1 - x0), dy = abs(y1 - y0);
     int dist = max(dx, dy);
@@ -247,27 +253,14 @@ void drawInterpolatedLine(int x0, int y0, int x1, int y1) {
 }
 
 void drawToolbar() {
-    int x = 0, y = CANVAS_HEIGHT;
-    for (int i = 0; i < BRUSH_SIZE_COUNT; i++) {
-        uint16_t bg = (BRUSH_SIZES[i] == brushSize) ? TFT_DARKGREY : TFT_BLACK;
-        tft.fillRect(x, y, BUTTON_WIDTH, TOOLBAR_HEIGHT, bg);
-        tft.drawRect(x, y, BUTTON_WIDTH, TOOLBAR_HEIGHT, TFT_WHITE);
-        tft.fillCircle(x + BUTTON_WIDTH/2, y + TOOLBAR_HEIGHT/2, BRUSH_SIZES[i], TFT_WHITE);
-        x += BUTTON_WIDTH;
-    }
-    for (int i = 0; i < COLOR_COUNT; i++) {
-        tft.fillRect(x, y, BUTTON_WIDTH, TOOLBAR_HEIGHT, COLORS[i]);
-        if (COLORS[i] == brushColor) {
-            tft.drawRect(x+2, y+2, BUTTON_WIDTH-4, TOOLBAR_HEIGHT-4, TFT_BLACK);
-            tft.drawRect(x+3, y+3, BUTTON_WIDTH-6, TOOLBAR_HEIGHT-6, TFT_WHITE);
-        }
-        x += BUTTON_WIDTH;
-    }
-    tft.fillRect(x, y, BUTTON_WIDTH, TOOLBAR_HEIGHT, TFT_DARKGREY);
-    tft.drawRect(x, y, BUTTON_WIDTH, TOOLBAR_HEIGHT, TFT_RED);
-    int pad = 4;
-    tft.drawLine(x+pad, y+pad, x+BUTTON_WIDTH-pad, y+TOOLBAR_HEIGHT-pad, TFT_RED);
-    tft.drawLine(x+BUTTON_WIDTH-pad, y+pad, x+pad, y+TOOLBAR_HEIGHT-pad, TFT_RED);
+    toolbar::draw(tft, brushSize, brushColor);
+}
+
+// Brief inverted flash so momentary buttons (undo/redo/clear) feel like they took.
+void flashButton(int index) {
+    toolbar::drawButton(tft, index, brushSize, brushColor, true);
+    delay(80);
+    toolbar::drawButton(tft, index, brushSize, brushColor);
 }
 
 void renderStrokes(uint8_t* data, size_t len) {
@@ -299,17 +292,22 @@ bool handleToolbarTouch(int x, int y) {
     if (now - lastToolbarTap < TOOLBAR_DEBOUNCE_MS) return true;
     lastToolbarTap = now;
 
-    int buttonIndex = x / BUTTON_WIDTH;
+    int buttonIndex = toolbar::buttonAt(x);
 
-    if (buttonIndex < BRUSH_SIZE_COUNT) {
+    if (buttonIndex < toolbar::FIRST_COLOR) {
         endStroke();
-        brushSize = BRUSH_SIZES[buttonIndex];
+        brushSize = toolbar::BRUSH_SIZES[buttonIndex];
         drawToolbar();
-    } else if (buttonIndex < BRUSH_SIZE_COUNT + COLOR_COUNT) {
+    } else if (buttonIndex < toolbar::UNDO) {
         endStroke();
-        brushColor = COLORS[buttonIndex - BRUSH_SIZE_COUNT];
+        brushColor = toolbar::COLORS[buttonIndex - toolbar::FIRST_COLOR];
         drawToolbar();
+    } else if (buttonIndex == toolbar::UNDO || buttonIndex == toolbar::REDO) {
+        endStroke();
+        sendHistory(buttonIndex == toolbar::UNDO ? MSG_UNDO : MSG_REDO);
+        flashButton(buttonIndex);
     } else {
+        flashButton(buttonIndex);
         clearCanvas();
     }
     return true;
