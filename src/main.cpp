@@ -11,7 +11,7 @@
 #include <WebSocketsClient.h>
 
 #include "provisioning.h"
-#include "toolbar.h"
+#include "clear_prompt.h"
 
 #ifndef SERVER_URL
 #define SERVER_URL "https://cydraw.bawdyshop.space"
@@ -82,6 +82,7 @@ String serverPath = "/ws";
 bool useSSL = false;
 
 // Touch state
+clear_prompt::Prompt clearPrompt;
 unsigned long lastToolbarTap = 0;
 constexpr unsigned long TOOLBAR_DEBOUNCE_MS = 200;
 int lastDrawX = -1, lastDrawY = -1;
@@ -253,7 +254,8 @@ void drawInterpolatedLine(int x0, int y0, int x1, int y1) {
 }
 
 void drawToolbar() {
-    toolbar::draw(tft, brushSize, brushColor);
+    if (clearPrompt.active()) clear_prompt::draw(tft);
+    else toolbar::draw(tft, brushSize, brushColor);
 }
 
 // Brief inverted flash so momentary buttons (undo/redo/clear) feel like they took.
@@ -307,8 +309,10 @@ bool handleToolbarTouch(int x, int y) {
         sendHistory(buttonIndex == toolbar::UNDO ? MSG_UNDO : MSG_REDO);
         flashButton(buttonIndex);
     } else {
-        flashButton(buttonIndex);
-        clearCanvas();
+        endStroke();
+        hasLastPoint = false;
+        clearPrompt.open();
+        drawToolbar();
     }
     return true;
 }
@@ -335,7 +339,9 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
             {
                 uint8_t msgType = payload[0];
                 if (msgType == MSG_STROKE && length > 1) {
+                    tft.setViewport(0, 0, SCREEN_WIDTH, CANVAS_HEIGHT);
                     renderStrokes(payload + 1, length - 1);
+                    tft.resetViewport();
                     Serial.printf("Received stroke: %d bytes\n", length - 1);
                 } else if (msgType == MSG_CLEAR) {
                     tft.fillRect(0, 0, SCREEN_WIDTH, CANVAS_HEIGHT, TFT_BLACK);
@@ -554,7 +560,11 @@ void loop() {
         int x = constrain(mapTouchX(p.x), 0, SCREEN_WIDTH - 1);
         int y = constrain(mapTouchY(p.y), 0, SCREEN_HEIGHT - 1);
 
-        if (!handleToolbarTouch(x, y)) {
+        auto action = clearPrompt.press(x, y);
+        if (action == clear_prompt::Confirm || action == clear_prompt::Cancel) {
+            if (action == clear_prompt::Confirm) clearCanvas();
+            drawToolbar();
+        } else if (action == clear_prompt::Pass && !handleToolbarTouch(x, y)) {
             if (y < CANVAS_HEIGHT) {
                 if (!strokeInProgress) beginStroke();
 
@@ -570,6 +580,7 @@ void loop() {
             }
         }
     } else {
+        clearPrompt.release();
         if (hasLastPoint) {
             endStroke();
             hasLastPoint = false;
